@@ -6,6 +6,7 @@ import { defaultConfig } from "./utils/merge-config";
 import { parseUtmParams } from "./utils/parse-utm-params";
 import { parseProps } from "./utils/props-parser";
 import { resolvePath } from "./utils/resolve-path";
+import { sendPayload } from "./utils/transport";
 
 declare const DEBUG_SCRIPT_URL: string;
 
@@ -50,31 +51,6 @@ declare const DEBUG_SCRIPT_URL: string;
       };
       document.head.appendChild(debugScript);
     }
-  }
-
-  async function sendWithBeaconOrFetch(
-    analyticsUrl: string,
-    stringifiedBody: string,
-    callback: (success: boolean) => void,
-  ): Promise<void> {
-    // First fallback: try sendBeacon
-    if (navigator.sendBeacon?.(analyticsUrl, stringifiedBody)) {
-      callback(true);
-      return;
-    }
-
-    // Second fallback: use fetch() with keepalive
-    fetch(analyticsUrl, {
-      method: "POST",
-      body: stringifiedBody,
-      headers: { "Content-Type": "application/json" },
-      keepalive: true,
-    })
-      .then(() => callback(true))
-      .catch((err: Error) => {
-        console.error("[onedollarstats] fetch() failed:", err.message);
-        callback(false);
-      });
   }
 
   async function send(data: Event): Promise<void> {
@@ -163,22 +139,8 @@ declare const DEBUG_SCRIPT_URL: string;
     const bin = String.fromCharCode(...bytes); // bytes -> binary string
     const payloadBase64 = btoa(bin); // binary -> Base64
 
-    const safeGetThreshold = 1500; // limit for query-string-containing URLs
-    const tryImageBeacon = payloadBase64.length <= safeGetThreshold;
-
-    if (tryImageBeacon) {
-      // Send via image beacon
-      const img = new Image(1, 1);
-
-      img.onload = () => onComplete(true);
-      // If loading image fails (server unavailable, blocked, etc.)
-      img.onerror = () =>
-        sendWithBeaconOrFetch(analyticsUrl, stringifiedBody, onComplete);
-
-      // Primary attempt: send data via image beacon (GET request with query string)
-      img.src = `${analyticsUrl}?data=${payloadBase64}`;
-    } else
-      await sendWithBeaconOrFetch(analyticsUrl, stringifiedBody, onComplete);
+    // Transport order and reasoning live in utils/transport.ts
+    sendPayload(analyticsUrl, stringifiedBody, payloadBase64, onComplete);
   }
 
   async function event(
