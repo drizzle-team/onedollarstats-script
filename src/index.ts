@@ -5,6 +5,7 @@ import { mergeConfig } from "./utils/merge-config";
 import { parseUtmParams } from "./utils/parse-utm-params";
 import { parseProps } from "./utils/props-parser";
 import { resolvePath } from "./utils/resolve-path";
+import { sendPayload } from "./utils/transport";
 import { shouldTrackPath } from "./utils/should-track";
 
 declare const DEBUG_SCRIPT_URL: string;
@@ -56,29 +57,8 @@ class AnalyticsTracker {
     this.setupAutocollect();
   }
 
-  private async sendWithBeaconOrFetch(stringifiedBody: string, callback: (success: boolean) => void): Promise<void> {
-    // First fallback: try sendBeacon
-    if (navigator.sendBeacon?.(this.config.collectorUrl, stringifiedBody)) {
-      callback(true);
-      return;
-    }
-
-    // Second fallback: use fetch() with keepalive
-    fetch(this.config.collectorUrl, {
-      method: "POST",
-      body: stringifiedBody,
-      headers: { "Content-Type": "application/json" },
-      keepalive: true
-    })
-      .then(({ ok }) => callback(ok))
-      .catch((err: Error) => {
-        console.error("[onedollarstats] fetch() failed:", err.message);
-        callback(false);
-      });
-  }
-
   // Handles localhost replacement, referrer, UTM parameters, and debug mode.
-  // Uses img beacon then `navigator.sendBeacon` if available, otherwise falls back to `fetch`.
+  // Transport order and reasoning live in utils/transport.ts.
   private async send(data: Event): Promise<void> {
     // Taken before any work or await, so the collector gets the moment the event fired, not when it arrived
     const ts = Date.now();
@@ -140,9 +120,6 @@ class AnalyticsTracker {
     const bin = String.fromCharCode(...bytes); // bytes → binary string
     const payloadBase64 = btoa(bin); // binary → Base64
 
-    const safeGetThreshold = 1500; // limit for query-string-containing URLs
-    const tryImageBeacon = payloadBase64.length <= safeGetThreshold;
-
     const onComplete = (success: boolean) => {
       const message = `${data.type} ${success ? "sent" : "failed to send"}`;
       if (window.__stonksModalReady) {
@@ -152,17 +129,7 @@ class AnalyticsTracker {
       }
     };
 
-    if (tryImageBeacon) {
-      // Send via image beacon
-      const img = new Image(1, 1);
-
-      img.onload = () => onComplete(true);
-      // If loading image fails (server unavailable, blocked, etc.)
-      img.onerror = () => this.sendWithBeaconOrFetch(stringifiedBody, onComplete);
-
-      // Primary attempt: send data via image beacon (GET request with query string)
-      img.src = `${this.config.collectorUrl}?data=${payloadBase64}`;
-    } else await this.sendWithBeaconOrFetch(stringifiedBody, onComplete);
+    sendPayload(this.config.collectorUrl, stringifiedBody, payloadBase64, onComplete);
   }
 
   // Prevents duplicate pageviews and respects include/exclude page rules. Automatically parses UTM parameters from URL.

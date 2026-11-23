@@ -1980,6 +1980,10 @@ describe.skip('Override APIs — filtering and empty inputs', () => {
   */
 });
 
+// Body of a fetch GET ?data=<base64> call
+const getBody = (call: unknown[]) => withoutTs(atob((call[0] as string).split('?data=')[1]!));
+const flush = () => new Promise(r => setTimeout(r, 0));
+
 describe('Transport — web platform fallback stack', () => {
   // Capture Image constructions so tests can drive load/error
   type StubImage = { src: string; onerror?: () => void };
@@ -2049,20 +2053,17 @@ describe('Transport — web platform fallback stack', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  test('web + small payload uses Image beacon with base64 data', () => {
+  test('web + small payload uses fetch GET ?data=<base64> (keepalive, no-cors), no Image', () => {
     mockPlatformOS = 'web';
     renderProvider({ hostname: 'example.com', devmode: true });
 
-    expect(imageInstances.length).toBe(1);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(imageInstances.length).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    const img = imageInstances[0]!;
-    expect(img.src).toMatch(/^https:\/\/collector\.onedollarstats\.com\/events\?data=/);
-
-    // Verify base64 decodes to expected JSON
-    const dataParam = img.src.split('?data=')[1]!;
-    const decoded = atob(dataParam);
-    expect(withoutTs(decoded)).toEqual({
+    const [url, opts] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toMatch(/^https:\/\/collector\.onedollarstats\.com\/events\?data=/);
+    expect(opts).toMatchObject({ method: 'GET', keepalive: true, mode: 'no-cors', credentials: 'omit' });
+    expect(getBody(fetchSpy.mock.calls[0]!)).toEqual({
       u: 'https://example.com/home',
       e: [{ t: 'PageView' }],
       debug: true // devmode on localhost
@@ -2077,55 +2078,58 @@ describe('Transport — web platform fallback stack', () => {
     nowSpy.mockRestore();
   });
 
-  test('web + image onerror fallback keeps the original ts, not the retry time', () => {
-    const sendBeaconSpy = vi.fn().mockReturnValue(true);
-    Object.defineProperty(globalThis, 'navigator', {
-      value: { sendBeacon: sendBeaconSpy },
-      configurable: true,
-      writable: true
-    });
+  test('web + fetch rejection falls back to the image with the original ts, not the retry time', async () => {
+    let rejectFetch: (e: Error) => void = () => {};
+    fetchSpy.mockImplementation(() => new Promise((_, reject) => (rejectFetch = reject)));
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
 
     mockPlatformOS = 'web';
     renderProvider({ hostname: 'example.com', devmode: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(imageInstances.length).toBe(0);
 
-    // The pixel fails later, e.g. after a slow network timeout
+    // fetch fails later, e.g. CSP connect-src or a network error
     nowSpy.mockReturnValue(1_700_000_005_000);
-    imageInstances[0]!.onerror?.();
+    rejectFetch(new TypeError('Failed to fetch'));
+    await flush();
 
-    expect(JSON.parse(sendBeaconSpy.mock.calls[0]![1]).e[0].ts).toBe(1_700_000_000_000);
+    expect(imageInstances.length).toBe(1);
+    expect(imageInstances[0]!.src).toBe(fetchSpy.mock.calls[0]![0]);
+    expect(JSON.parse(atob(imageInstances[0]!.src.split('?data=')[1]!)).e[0].ts).toBe(1_700_000_000_000);
     nowSpy.mockRestore();
   });
 
-  test('web + image onerror falls back to navigator.sendBeacon', () => {
+  test('web + fetch rejection never falls through to navigator.sendBeacon', async () => {
     const sendBeaconSpy = vi.fn().mockReturnValue(true);
     Object.defineProperty(globalThis, 'navigator', {
       value: { sendBeacon: sendBeaconSpy },
       configurable: true,
       writable: true
     });
+    fetchSpy.mockRejectedValue(new TypeError('Failed to fetch'));
 
     mockPlatformOS = 'web';
     renderProvider({ hostname: 'example.com', devmode: true });
+    await flush();
 
     expect(imageInstances.length).toBe(1);
     expect(sendBeaconSpy).not.toHaveBeenCalled();
-
-    // Trigger image error → should call sendBeacon
-    imageInstances[0]!.onerror?.();
-    expect(sendBeaconSpy).toHaveBeenCalledTimes(1);
-    expect(sendBeaconSpy).toHaveBeenCalledWith(
-      'https://collector.onedollarstats.com/events',
-      jsonBody({
-        u: 'https://example.com/home',
-        e: [{ t: 'PageView' }],
-        debug: true
-      })
-    );
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  test('web + sendBeacon returns true does NOT call fetch', () => {
+  // Oversized payload: too big for a GET URL, so it takes the sendBeacon → fetch POST path
+  const huge = 'x'.repeat(2000);
+  function HugePayloadScreen() {
+    const { event } = useAnalytics();
+    useEffect(() => {
+      event('huge', { huge });
+    }, [event]);
+    return createElement('div');
+  }
+  const renderHuge = () =>
+    render(providerEl({ hostname: 'example.com', devmode: true, autocollect: false }, createElement(HugePayloadScreen)));
+
+  test('web + oversized payload + sendBeacon returns true does NOT call fetch', () => {
     const sendBeaconSpy = vi.fn().mockReturnValue(true);
     Object.defineProperty(globalThis, 'navigator', {
       value: { sendBeacon: sendBeaconSpy },
@@ -2134,14 +2138,14 @@ describe('Transport — web platform fallback stack', () => {
     });
 
     mockPlatformOS = 'web';
-    renderProvider({ hostname: 'example.com', devmode: true });
-    imageInstances[0]!.onerror?.();
+    renderHuge();
 
+    expect(imageInstances.length).toBe(0);
     expect(sendBeaconSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  test('web + sendBeacon returns false falls back to fetch with keepalive', () => {
+  test('web + oversized payload + sendBeacon returns false falls back to fetch POST with keepalive, text/plain', () => {
     const sendBeaconSpy = vi.fn().mockReturnValue(false);
     Object.defineProperty(globalThis, 'navigator', {
       value: { sendBeacon: sendBeaconSpy },
@@ -2150,26 +2154,22 @@ describe('Transport — web platform fallback stack', () => {
     });
 
     mockPlatformOS = 'web';
-    renderProvider({ hostname: 'example.com', devmode: true });
-    imageInstances[0]!.onerror?.();
+    renderHuge();
 
     expect(sendBeaconSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).toHaveBeenCalledWith(
-      'https://collector.onedollarstats.com/events',
-      expect.objectContaining({
-        method: 'POST',
-        keepalive: true,
-        body: jsonBody({
-          u: 'https://example.com/home',
-          e: [{ t: 'PageView' }],
-          debug: true
-        })
-      })
-    );
+    const [url, opts] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://collector.onedollarstats.com/events');
+    expect(opts).toMatchObject({ method: 'POST', keepalive: true, credentials: 'omit' });
+    expect(opts.headers).toBeUndefined(); // string body => text/plain, a CORS simple request
+    expect(withoutTs(opts.body as string)).toEqual({
+      u: 'https://example.com/home',
+      e: [{ t: 'huge', p: { huge } }],
+      debug: true
+    });
   });
 
-  test('web + sendBeacon undefined goes straight to fetch with keepalive', () => {
+  test('web + oversized payload + sendBeacon undefined goes straight to fetch POST with keepalive', () => {
     Object.defineProperty(globalThis, 'navigator', {
       value: {}, // no sendBeacon at all
       configurable: true,
@@ -2177,48 +2177,15 @@ describe('Transport — web platform fallback stack', () => {
     });
 
     mockPlatformOS = 'web';
-    renderProvider({ hostname: 'example.com', devmode: true });
-    imageInstances[0]!.onerror?.();
+    renderHuge();
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const opts = fetchSpy.mock.calls[0]![1] as RequestInit;
+    expect(opts.method).toBe('POST');
     expect(opts.keepalive).toBe(true);
   });
 
-  test('web + payload too large skips Image, goes to sendBeacon/fetch path', () => {
-    const sendBeaconSpy = vi.fn().mockReturnValue(true);
-    Object.defineProperty(globalThis, 'navigator', {
-      value: { sendBeacon: sendBeaconSpy },
-      configurable: true,
-      writable: true
-    });
-
-    mockPlatformOS = 'web';
-    // Build a screen that fires an event with a huge prop, pushing the base64-encoded
-    // payload past the 1500-char threshold so the Image path is bypassed.
-    const huge = 'x'.repeat(2000);
-    function HugePayloadScreen() {
-      const { event } = useAnalytics();
-      useEffect(() => {
-        event('huge', { huge });
-      }, [event]);
-      return createElement('div');
-    }
-    render(
-      providerEl(
-        { hostname: 'example.com', devmode: true, autocollect: false },
-        createElement(HugePayloadScreen)
-      )
-    );
-
-    // Image was NOT used for the huge event
-    expect(imageInstances.length).toBe(0);
-    // sendBeacon was called directly
-    expect(sendBeaconSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  test('web + small payload sends correct body via Image (props included)', () => {
+  test('web + small payload sends correct body via fetch GET (props included)', () => {
     mockPlatformOS = 'web';
     function ScreenFiresEvent() {
       const { event } = useAnalytics();
@@ -2234,10 +2201,9 @@ describe('Transport — web platform fallback stack', () => {
       )
     );
 
-    expect(imageInstances.length).toBe(1);
-    const img = imageInstances[0]!;
-    const dataParam = img.src.split('?data=')[1]!;
-    expect(withoutTs(atob(dataParam))).toEqual({
+    expect(imageInstances.length).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(getBody(fetchSpy.mock.calls[0]!)).toEqual({
       u: 'https://example.com/home',
       e: [{ t: 'signup', p: { tier: 'pro' } }],
       debug: true
@@ -2249,7 +2215,8 @@ describe('Development gating (__DEV__ / localhost) and devmode', () => {
   type StubImage = { src: string; onerror?: () => void };
   let imageInstances: StubImage[];
   const fetchBody = (call = -1) => withoutTs(fetchSpy.mock.calls.at(call)![1].body);
-  const imageBody = (i = -1) => withoutTs(atob(imageInstances.at(i)!.src.split('?data=')[1]!));
+  // web sends small payloads as fetch GET ?data=<base64>
+  const webBody = (call = -1) => getBody(fetchSpy.mock.calls.at(call)!);
 
   beforeEach(() => {
     imageInstances = [];
@@ -2330,8 +2297,9 @@ describe('Development gating (__DEV__ / localhost) and devmode', () => {
   test('web on localhost with devmode sends with debug: true', () => {
     mockPlatformOS = 'web';
     renderProvider({ hostname: 'example.com', devmode: true });
-    expect(imageInstances).toHaveLength(1);
-    expect(imageBody().debug).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]![1].method).toBe('GET');
+    expect(webBody().debug).toBe(true);
   });
 
   test('web dev bundle on a LAN address without devmode sends nothing', () => {
@@ -2340,6 +2308,7 @@ describe('Development gating (__DEV__ / localhost) and devmode', () => {
     vi.stubGlobal('location', new URL('http://192.168.1.20:8081/home'));
     renderProvider({ hostname: 'example.com' });
     expect(imageInstances).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   test('web production host ignores devmode: true (still sends, debug: false)', () => {
@@ -2347,8 +2316,8 @@ describe('Development gating (__DEV__ / localhost) and devmode', () => {
     vi.stubGlobal('location', new URL('https://example.com/home'));
     expect(window.location.hostname).toBe('example.com');
     renderProvider({ hostname: 'example.com', devmode: true });
-    expect(imageInstances).toHaveLength(1);
-    expect(imageBody().debug).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(webBody().debug).toBe(false);
   });
 
   test('logs a hint in development when devmode is off', () => {
@@ -2500,6 +2469,7 @@ describe('Native User-Agent', () => {
     act(() => result.current.view('/big', { blob: 'a'.repeat(2000) }));
     // (devmode: jsdom runs on localhost, which drops events otherwise)
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.lastCall?.[1]?.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(fetchSpy.mock.lastCall?.[1]?.method).toBe('POST');
+    expect(fetchSpy.mock.lastCall?.[1]?.headers).toBeUndefined(); // no custom UA, no content-type: text/plain
   });
 });

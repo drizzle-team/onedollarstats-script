@@ -426,34 +426,33 @@ function uaToken(value: unknown): string {
   return String(value ?? '').replace(/[^\w .-]/g, '').trim().slice(0, 64);
 }
 
-// Pixel GET first, then sendBeacon, then fetch
+// Same order as utils/transport.ts (kept inline: dist/expo.js is emitted without bundling, so it can't
+// import from utils). fetch GET first so the page's `load` never waits on the collector; image beacon only
+// when fetch is missing or rejected (CSP connect-src); sendBeacon for oversized payloads, then fetch POST.
 function sendWeb(collectorUrl: string, body: string): void {
   // btoa only takes Latin-1, so encode to UTF-8 bytes first
   const bytes = new TextEncoder().encode(body);
   const bin = String.fromCharCode(...bytes);
   const payloadBase64 = btoa(bin);
+  const hasFetch = typeof fetch === 'function';
 
   if (payloadBase64.length <= SAFE_GET_THRESHOLD) {
-    const img = new Image(1, 1);
-    img.onerror = () => sendBeaconOrFetch(collectorUrl, body);
-    img.src = `${collectorUrl}?data=${payloadBase64}`;
+    const url = `${collectorUrl}?data=${payloadBase64}`;
+    const viaImage = () => {
+      new Image(1, 1).src = url;
+    };
+    if (!hasFetch) return viaImage();
+    // no-cors: a proxied collector without ACAO must not make fetch reject after delivery and double-send
+    fetch(url, { method: 'GET', keepalive: true, credentials: 'omit', mode: 'no-cors' }).catch(viaImage);
     return;
   }
 
-  sendBeaconOrFetch(collectorUrl, body);
-}
-
-function sendBeaconOrFetch(collectorUrl: string, body: string): void {
-  if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(collectorUrl, body)) {
-    return;
-  }
-
-  fetch(collectorUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body,
-    keepalive: true
-  }).catch(() => {});
+  try {
+    if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(collectorUrl, body)) return;
+  } catch {} // a patched sendBeacon can throw
+  if (!hasFetch) return;
+  // String body is sent as text/plain: a CORS simple request, no preflight
+  fetch(collectorUrl, { method: 'POST', body, keepalive: true, credentials: 'omit' }).catch(() => {});
 }
 
 // '/admin' matches '/admin' and '/admin/users', not '/administrator'
